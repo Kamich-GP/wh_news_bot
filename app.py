@@ -1,5 +1,6 @@
 import html
 import html.parser
+import logging
 import os
 import re
 import threading
@@ -20,11 +21,14 @@ FINAL_LINE = os.environ.get(
     '<a href="https://t.me/gameplusbackstage">GP Backstage</a> | #новости',
 )
 MEDIA_TIMEOUT = float(os.environ.get("MEDIA_TIMEOUT", "0.9"))
+MAX_CAPTION_LENGTH = 1024
 CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "-1003371396924"))
 GP_CHANNEL_ID = int(os.environ.get("GP_CHANNEL_ID", "-1001262467981"))
 
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML", threaded=False)
 app = Flask(__name__)
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+logger = logging.getLogger(__name__)
 
 media_groups = {}
 pending_posts = {}
@@ -244,6 +248,64 @@ def sort_entities(entities):
     return sorted(unique, key=lambda entity: (entity.offset, -entity.length))
 
 
+def fit_caption(text, entities, limit=MAX_CAPTION_LENGTH):
+    """Trim caption body to Telegram's UTF-16 limit while preserving the suffix."""
+    if utf16_len(text) <= limit:
+        return text, entities
+
+    suffix_start = text.rfind("\n")
+    if suffix_start < 0:
+        suffix_start = len(text)
+
+    has_separator = suffix_start < len(text)
+    suffix = text[suffix_start + 1:] if has_separator else ""
+    suffix_units = utf16_len(suffix)
+    separator_units = 1 if has_separator else 0
+    body_budget = max(0, limit - suffix_units - separator_units)
+
+    body = text[:suffix_start]
+    kept_chars = []
+    used_units = 0
+    for char in body:
+        char_units = utf16_len(char)
+        if used_units + char_units > body_budget:
+            break
+        kept_chars.append(char)
+        used_units += char_units
+
+    truncated_body = "".join(kept_chars).rstrip()
+    if truncated_body and utf16_len(truncated_body) < body_budget:
+        truncated_body += "…"
+
+    new_text = truncated_body + ("\n" if has_separator else "") + suffix
+    body_end = utf16_len(truncated_body)
+    new_suffix_start = body_end + (1 if has_separator else 0)
+    new_entities = []
+
+    for entity in entities or []:
+        start = entity.offset
+        end = start + entity.length
+        if start < body_end:
+            clipped_end = min(end, body_end)
+            if clipped_end > start:
+                new_entities.append(copy_entity(entity, start, clipped_end - start))
+        old_suffix_start = utf16_len(text[:suffix_start + 1]) if has_separator else utf16_len(text)
+        if has_separator and end > old_suffix_start:
+            suffix_entity_start = max(start, old_suffix_start)
+            suffix_entity_end = min(end, utf16_len(text))
+            if suffix_entity_end > suffix_entity_start:
+                new_entities.append(
+                    copy_entity(
+                        entity,
+                        new_suffix_start + suffix_entity_start - old_suffix_start,
+                        suffix_entity_end - suffix_entity_start,
+                    )
+                )
+
+    logger.warning("Caption was truncated to Telegram's %s-character limit", limit)
+    return new_text, sort_entities(new_entities)
+
+
 def utf16_to_py_index_map(text: str):
     mapping = {}
     utf_offset = 0
@@ -351,7 +413,7 @@ def render_html(text: str, entities=None) -> str:
 def edit_caption(caption: str, entities=None):
     if not caption:
         final_text, final_entities = html_to_text_and_entities(FINAL_LINE)
-        return final_text, final_entities
+        return fit_caption(final_text, final_entities)
 
     line_infos = []
     position = 0
@@ -378,7 +440,7 @@ def edit_caption(caption: str, entities=None):
 
     if not kept_lines:
         final_text, final_entities = html_to_text_and_entities(FINAL_LINE)
-        return final_text, final_entities
+        return fit_caption(final_text, final_entities)
 
     # Replace the original last line with FINAL_LINE. If the original last line
     # was already removed by the forbidden phrase filter, keep the remaining text.
@@ -433,7 +495,7 @@ def edit_caption(caption: str, entities=None):
     for entity in final_entities:
         new_entities.append(copy_entity(entity, final_start + entity.offset, entity.length))
 
-    return "\n".join(new_lines), sort_entities(new_entities)
+    return fit_caption("\n".join(new_lines), sort_entities(new_entities))
 
 
 def edit_caption_html(original_caption_html: str) -> str:
@@ -554,14 +616,17 @@ def process_single_media(message):
     if not message.caption:
         return
 
-    new_caption = edit_message_caption_html(message)
-    item = build_single_item(message, new_caption)
+    try:
+        new_caption = edit_message_caption_html(message)
+        item = build_single_item(message, new_caption)
 
-    if not item:
-        return
+        if not item:
+            return
 
-    draft_id = save_pending_post([item])
-    send_single_item(message.chat.id, item, reply_markup=make_send_markup(draft_id))
+        draft_id = save_pending_post([item])
+        send_single_item(message.chat.id, item, reply_markup=make_send_markup(draft_id))
+    except Exception:
+        logger.exception("Failed to process media message %s", message.message_id)
 
 
 def process_media_group(group_id):
@@ -571,48 +636,43 @@ def process_media_group(group_id):
     if not group:
         return
 
-    messages = sorted(group["messages"], key=lambda m: m.message_id)
-    first = next((message for message in messages if message.caption), None)
+    try:
+        messages = sorted(group["messages"], key=lambda m: m.message_id)
+        first = next((message for message in messages if message.caption), None)
 
-    if not first:
-        return
+        if not first:
+            return
 
-    new_caption = edit_message_caption_html(first)
-    items = []
+        new_caption = edit_message_caption_html(first)
+        items = []
 
-    for message in messages:
-        if message.content_type == "photo":
-            item = {
-                "type": "photo",
-                "file_id": message.photo[-1].file_id,
-                "caption": None,
-            }
-        elif message.content_type == "video":
-            item = {
-                "type": "video",
-                "file_id": message.video.file_id,
-                "caption": None,
-            }
-        else:
-            continue
+        for message in messages:
+            if message.content_type == "photo":
+                item = {"type": "photo", "file_id": message.photo[-1].file_id, "caption": None}
+            elif message.content_type == "video":
+                item = {"type": "video", "file_id": message.video.file_id, "caption": None}
+            else:
+                continue
 
-        items.append(item)
+            items.append(item)
 
-    if items:
-        items[0]["caption"] = new_caption
-        draft_id = save_pending_post(items)
-        media = []
-        for index, item in enumerate(items):
-            media_item = build_media_item(item, with_caption=index == 0)
-            if media_item:
-                media.append(media_item)
+        if items:
+            items[0]["caption"] = new_caption
+            draft_id = save_pending_post(items)
+            media = [
+                media_item
+                for index, item in enumerate(items)
+                if (media_item := build_media_item(item, with_caption=index == 0))
+            ]
 
-        bot.send_media_group(group["chat_id"], media)
-        bot.send_message(
-            group["chat_id"],
-            "Пост готов к отправке в канал.",
-            reply_markup=make_send_markup(draft_id),
-        )
+            bot.send_media_group(group["chat_id"], media)
+            bot.send_message(
+                group["chat_id"],
+                "Пост готов к отправке в канал.",
+                reply_markup=make_send_markup(draft_id),
+            )
+    except Exception:
+        logger.exception("Failed to process media group %s", group_id)
 
 
 def schedule_media_group_processing(group_id):
@@ -622,7 +682,10 @@ def schedule_media_group_processing(group_id):
             if not group or time.time() - group["last_update"] < MEDIA_TIMEOUT:
                 return
 
-        process_media_group(group_id)
+        try:
+            process_media_group(group_id)
+        except Exception:
+            logger.exception("Unhandled media group timer error for %s", group_id)
 
     timer = threading.Timer(MEDIA_TIMEOUT, process_if_idle)
     timer.daemon = True
@@ -685,10 +748,17 @@ def handle_send_to_channel(call):
         with lock:
             draft["sent_targets"].discard(target_key)
 
-        bot.answer_callback_query(call.id, f"Не удалось отправить: {error}", show_alert=True)
+        logger.exception("Failed to send draft %s to target %s", draft_id, target_key)
+        try:
+            bot.answer_callback_query(call.id, "Не удалось отправить пост. Проверьте логи сервиса.", show_alert=True)
+        except Exception:
+            logger.exception("Failed to answer callback %s", call.id)
         return
 
-    bot.answer_callback_query(call.id, target["success_text"])
+    try:
+        bot.answer_callback_query(call.id, target["success_text"])
+    except Exception:
+        logger.exception("Failed to answer successful callback %s", call.id)
 
     with lock:
         all_sent = all(key in draft["sent_targets"] for key in SEND_TARGETS)
@@ -716,8 +786,11 @@ def webhook():
         if header_secret != WEBHOOK_SECRET:
             abort(403)
 
-    update = Update.de_json(request.get_data().decode("utf-8"))
-    bot.process_new_updates([update])
+    try:
+        update = Update.de_json(request.get_data().decode("utf-8"))
+        bot.process_new_updates([update])
+    except Exception:
+        logger.exception("Unhandled Telegram update error")
     return "", 200
 
 

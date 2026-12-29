@@ -16,3 +16,7 @@ services:
         value: '<a href="https://t.me/gameplusbackstage">GP Backstage</a> | #новости'
       - key: MEDIA_TIMEOUT
         value: "0.9"
+      - key: CHANNEL_ID
+        value: "-1003371396924"
+      - key: GP_CHANNEL_ID
+        value: "-1001262467981"
